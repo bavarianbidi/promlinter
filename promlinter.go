@@ -3,7 +3,11 @@ package promlinter
 import (
 	"fmt"
 	"go/ast"
+	"go/constant"
 	"go/token"
+	"go/types"
+	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -11,6 +15,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil/promlint"
 	dto "github.com/prometheus/client_model/go"
+	"golang.org/x/tools/go/packages"
 )
 
 var (
@@ -86,24 +91,23 @@ func (m *MetricFamilyWithPos) Labels() []string {
 	var arr []string
 	if len(m.MetricFamily.Metric) > 0 {
 		for _, label := range m.MetricFamily.Metric[0].Label {
-			if label.Value != nil {
-				arr = append(arr,
-					fmt.Sprintf("%s=%s",
-						strings.Trim(*label.Name, `"`),
-						strings.Trim(*label.Value, `"`)))
-			} else {
-				arr = append(arr, strings.Trim(*label.Name, `"`))
-			}
+			// Always print just the label name, regardless of whether it has a value (const label) or not (variable label)
+			arr = append(arr, strings.Trim(*label.Name, `"`))
 		}
 	}
 	return arr
 }
 
 type visitor struct {
-	fs      *token.FileSet
-	metrics []MetricFamilyWithPos
-	issues  []Issue
-	strict  bool
+	fs             *token.FileSet
+	metrics        []MetricFamilyWithPos
+	issues         []Issue
+	strict         bool
+	file           *ast.File
+	imports        map[string]string          // Import alias -> package path
+	packageInfo    map[string]*packages.Package // Package path -> package info
+	currentPackage string
+	moduleRoot     string
 }
 
 type opt struct {
@@ -118,15 +122,155 @@ type opt struct {
 	constLabels map[string]string
 }
 
-func RunList(fs *token.FileSet, files []*ast.File, strict bool) []MetricFamilyWithPos {
-	v := &visitor{
-		fs:      fs,
-		metrics: make([]MetricFamilyWithPos, 0),
-		issues:  make([]Issue, 0),
-		strict:  strict,
+// findModuleRootFromFiles detects the Go module root from file paths
+func findModuleRootFromFiles(filePaths []string) string {
+	for _, path := range filePaths {
+		if path != "" && path != "<unknown>" {
+			return findModuleRoot(path)
+		}
+	}
+	return ""
+}
+
+// findModuleRoot walks up the directory tree to find go.mod
+func findModuleRoot(startPath string) string {
+	path := filepath.Dir(startPath)
+	for {
+		if _, err := os.Stat(filepath.Join(path, "go.mod")); err == nil {
+			return path
+		}
+		parent := filepath.Dir(path)
+		if parent == path {
+			// Reached filesystem root
+			return ""
+		}
+		path = parent
+	}
+}
+
+// buildImportsMap extracts import paths and their aliases from a file
+func (v *visitor) buildImportsMap(file *ast.File) {
+	for _, imp := range file.Imports {
+		pkgPath := strings.Trim(imp.Path.Value, `"`)
+		alias := ""
+
+		if imp.Name != nil {
+			alias = imp.Name.Name
+		} else {
+			// If no alias, use the last component of the package path
+			parts := strings.Split(pkgPath, "/")
+			alias = parts[len(parts)-1]
+		}
+
+		v.imports[alias] = pkgPath
+	}
+}
+
+// preloadPackages loads type information for all imported packages
+func (v *visitor) preloadPackages(filePaths []string) {
+	if v.moduleRoot == "" {
+		return
 	}
 
+	cfg := &packages.Config{
+		Mode: packages.NeedTypes | packages.NeedTypesInfo,
+		Dir:  v.moduleRoot,
+	}
+
+	// Load all imported packages
+	pkgPaths := make([]string, 0, len(v.imports))
+	for _, path := range v.imports {
+		pkgPaths = append(pkgPaths, path)
+	}
+
+	if len(pkgPaths) == 0 {
+		return
+	}
+
+	pkgs, err := packages.Load(cfg, pkgPaths...)
+	if err != nil {
+		return
+	}
+
+	for _, pkg := range pkgs {
+		if pkg.Types != nil {
+			v.packageInfo[pkg.ID] = pkg
+			if pkg.PkgPath != "" {
+				v.packageInfo[pkg.PkgPath] = pkg
+			}
+		}
+	}
+}
+
+// resolveConstantValue looks up a constant in loaded packages
+func (v *visitor) resolveConstantValue(pkgAlias, constName string) (string, bool) {
+	pkgPath, ok := v.imports[pkgAlias]
+	if !ok {
+		return "", false
+	}
+
+	pkg, ok := v.packageInfo[pkgPath]
+	if !ok {
+		pkg, ok = v.packageInfo[strings.TrimPrefix(pkgPath, "github.com/")]
+		if !ok {
+			return "", false
+		}
+	}
+
+	if pkg == nil {
+		return "", false
+	}
+
+	// Look up the constant in the package's type info
+	if pkg.Types == nil {
+		return "", false
+	}
+
+	obj := pkg.Types.Scope().Lookup(constName)
+	if obj == nil {
+		return "", false
+	}
+
+	// Ensure it's a constant
+	c, ok := obj.(*types.Const)
+	if !ok {
+		return "", false
+	}
+
+	// Get the constant value
+	val := c.Val()
+	if val.Kind() != constant.String {
+		return "", false
+	}
+
+	// Extract the string value (removing quotes)
+	return constant.StringVal(val), true
+}
+
+func RunList(fs *token.FileSet, files []*ast.File, strict bool) []MetricFamilyWithPos {
+	v := &visitor{
+		fs:           fs,
+		metrics:      make([]MetricFamilyWithPos, 0),
+		issues:       make([]Issue, 0),
+		strict:       strict,
+		packageInfo:  make(map[string]*packages.Package),
+		imports:      make(map[string]string),
+		currentPackage: "",
+	}
+
+	// Extract file paths and detect module root for package loading
+	var filePaths []string
+	fs.Iterate(func(f *token.File) bool {
+		filePaths = append(filePaths, f.Name())
+		return true
+	})
+	v.moduleRoot = findModuleRootFromFiles(filePaths)
+
 	for _, file := range files {
+		v.file = file
+		v.imports = make(map[string]string)
+		v.buildImportsMap(file)
+		v.preloadPackages(filePaths)
 		ast.Walk(v, file)
 	}
 
@@ -138,13 +282,28 @@ func RunList(fs *token.FileSet, files []*ast.File, strict bool) []MetricFamilyWi
 
 func RunLint(fs *token.FileSet, files []*ast.File, s Setting) []Issue {
 	v := &visitor{
-		fs:      fs,
-		metrics: make([]MetricFamilyWithPos, 0),
-		issues:  make([]Issue, 0),
-		strict:  s.Strict,
+		fs:           fs,
+		metrics:      make([]MetricFamilyWithPos, 0),
+		issues:       make([]Issue, 0),
+		strict:       s.Strict,
+		packageInfo:  make(map[string]*packages.Package),
+		imports:      make(map[string]string),
+		currentPackage: "",
 	}
 
+	// Extract file paths and detect module root for package loading
+	var filePaths []string
+	fs.Iterate(func(f *token.File) bool {
+		filePaths = append(filePaths, f.Name())
+		return true
+	})
+	v.moduleRoot = findModuleRootFromFiles(filePaths)
+
 	for _, file := range files {
+		v.file = file
+		v.imports = make(map[string]string)
+		v.buildImportsMap(file)
+		v.preloadPackages(filePaths)
 		ast.Walk(v, file)
 	}
 
@@ -312,6 +471,20 @@ func (v *visitor) parseOpts(optArgs []ast.Expr, metricType dto.MetricType) ast.V
 
 	if opts == nil {
 		return v
+	}
+
+	// Add const labels from opts to the metric
+	if opts != nil && len(opts.constLabels) > 0 {
+		if metric == nil {
+			metric = &dto.Metric{}
+		}
+		for k, v := range opts.constLabels {
+			metric.Label = append(metric.Label,
+				&dto.LabelPair{
+					Name:  &k,
+					Value: &v,
+				})
+		}
 	}
 
 	currentMetric := dto.MetricFamily{
@@ -488,10 +661,40 @@ func (v *visitor) parseCompositeOpts(stmt *ast.CompositeLit) *opt {
 
 	for _, elt := range stmt.Elts {
 
-		// labels
+		// labels - handle string literals
 		label, ok := elt.(*ast.BasicLit)
 		if ok {
 			metricOption.labels = append(metricOption.labels, strings.Trim(label.Value, `"`))
+			continue
+		}
+
+		// labels - handle identifier references (e.g., verbLabel, hostLabel) or imported constants
+		ident, ok := elt.(*ast.Ident)
+		if ok {
+			// For identifiers, try to resolve their value
+			if ident.Obj != nil && ident.Obj.Decl != nil {
+				if valSpec, ok := ident.Obj.Decl.(*ast.ValueSpec); ok && len(valSpec.Values) > 0 {
+					if strVal, ok := valSpec.Values[0].(*ast.BasicLit); ok {
+						metricOption.labels = append(metricOption.labels, strings.Trim(strVal.Value, `"`))
+						continue
+					}
+				}
+			}
+			// If we can't resolve it, use the identifier name as a placeholder
+			metricOption.labels = append(metricOption.labels, ident.Name)
+			continue
+		}
+
+		// labels - handle selector expressions (e.g., testpkg.EnvironmentLabel)
+		sel, ok := elt.(*ast.SelectorExpr)
+		if ok {
+			// Try to resolve the selector using parseValue
+			if resolved, ok := v.parseValue("label", sel); ok {
+				metricOption.labels = append(metricOption.labels, resolved)
+			} else {
+				// Fallback: use the selector name
+				metricOption.labels = append(metricOption.labels, sel.Sel.Name)
+			}
 			continue
 		}
 
@@ -525,6 +728,54 @@ func (v *visitor) parseCompositeOpts(stmt *ast.CompositeLit) *opt {
 
 		object, ok := kvExpr.Key.(*ast.Ident)
 		if !ok {
+			continue
+		}
+
+		// Handle ConstLabels field - it contains a map of label key-value pairs
+		if object.Name == "ConstLabels" {
+			if metricOption.constLabels == nil {
+				metricOption.constLabels = map[string]string{}
+			}
+
+			// ConstLabels is expected to be a composite literal (map)
+			if lit, ok := kvExpr.Value.(*ast.CompositeLit); ok {
+				for _, elt := range lit.Elts {
+					// Each element should be a KeyValueExpr
+					if kvp, ok := elt.(*ast.KeyValueExpr); ok {
+						var keyStr string
+						
+					// Extract the key - can be BasicLit (string literal), Ident (constant reference), or SelectorExpr (imported constant)
+					if keyLit, ok := kvp.Key.(*ast.BasicLit); ok {
+						keyStr = strings.Trim(keyLit.Value, `"`)
+					} else if keyIdent, ok := kvp.Key.(*ast.Ident); ok {
+						// Key is an identifier - try to resolve it
+						if resolvedKey, ok := v.parseValue("ConstLabelKey", keyIdent); ok {
+							keyStr = resolvedKey
+						} else {
+							keyStr = keyIdent.Name // Use identifier name as fallback
+						}
+					} else if keySel, ok := kvp.Key.(*ast.SelectorExpr); ok {
+						// Key is a selector expression (e.g., package.Constant) - try to resolve it
+						if resolvedKey, ok := v.parseValue("ConstLabelKey", keySel); ok {
+							keyStr = resolvedKey
+						} else {
+							// Fallback: use the last part of selector
+							keyStr = keySel.Sel.Name
+						}
+					} else {
+						continue // Skip if we can't determine the key
+					}
+						
+						// Parse the value using parseValue to handle imported constants
+						valStr, ok := v.parseValue("ConstLabels["+keyStr+"]", kvp.Value)
+						if ok {
+							metricOption.constLabels[keyStr] = valStr
+						} else {
+							metricOption.constLabels[keyStr] = "?"
+						}
+					}
+				}
+			}
 			continue
 		}
 
@@ -607,6 +858,17 @@ func (v *visitor) parseValue(object string, n ast.Node) (string, bool) {
 			}
 
 			return x + y, true
+		}
+
+	// Handle package.Constant selector expressions
+	case *ast.SelectorExpr:
+		if ident, ok := t.X.(*ast.Ident); ok {
+			// Try to resolve imported constant
+			if val, ok := v.resolveConstantValue(ident.Name, t.Sel.Name); ok {
+				return val, true
+			}
+			// Fall back to placeholder
+			return ident.Name + "." + t.Sel.Name, true
 		}
 
 	// We can only cover some basic cases here
